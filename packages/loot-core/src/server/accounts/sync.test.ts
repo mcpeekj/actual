@@ -1235,4 +1235,200 @@ describe('SimpleFin batch sync', () => {
       transactions.find(t => t.imported_id === 'provider-tx-1'),
     ).toBeDefined();
   });
+
+  function sweepTransaction(id, date, amount) {
+    return {
+      booked: true,
+      date,
+      payeeName: 'Into Core Account Fdic Insured Deposit at Wells Fargo',
+      notes: `${amount < 0 ? 'PURCHASE INTO CORE ACCOUNT' : 'REDEMPTION FROM CORE ACCOUNT'} FDIC INSURED DEPOSIT (Cash)`,
+      transactionAmount: { amount: String(amount) },
+      transactionId: id,
+    };
+  }
+
+  function simpleFinResponse(providerAccountId, transactionList, balance) {
+    return {
+      [providerAccountId]: {
+        transactions: { all: transactionList, booked: [], pending: [] },
+        balances: [],
+        startingBalance: balance,
+      },
+      errors: {},
+    };
+  }
+
+  async function getAccountRows(acctId) {
+    return db.all<{
+      amount: number;
+      financial_id: string | null;
+      imported_description: string | null;
+    }>(
+      `SELECT amount, financial_id, imported_description FROM transactions
+       WHERE acct = ? AND tombstone = 0 ORDER BY date, id`,
+      [acctId],
+    );
+  }
+
+  test('leaves internal core-account sweeps out of the register', async () => {
+    const providerAccountId = 'sf-account-hsa';
+    const acctId = await db.insertAccount({
+      id: 'acct-hsa',
+      account_id: providerAccountId,
+      name: 'HSA',
+      account_sync_source: 'simpleFin',
+      offbudget: 1,
+    });
+
+    mockSimpleFinTransactions(
+      simpleFinResponse(
+        providerAccountId,
+        [
+          {
+            booked: true,
+            date: '2017-10-02',
+            payeeName: 'Coffee Shop',
+            transactionAmount: { amount: '-12.34' },
+            transactionId: 'tx-coffee',
+          },
+          sweepTransaction('tx-sweep-1', '2017-10-03', -300),
+          sweepTransaction('tx-sweep-2', '2017-10-04', 300),
+        ],
+        100000,
+      ),
+    );
+
+    const results = await simpleFinBatchSync([
+      { id: acctId, account_id: providerAccountId },
+    ]);
+    expect(results[0].res.error_code).toBeUndefined();
+
+    const rows = await getAccountRows(acctId);
+    // Starting balance + the real transaction only.
+    expect(rows).toHaveLength(2);
+    expect(rows.some(row => row.financial_id?.startsWith('tx-sweep'))).toBe(
+      false,
+    );
+
+    // The starting balance absorbs the filtered rows, so the account still
+    // matches the reported balance.
+    const total = rows.reduce((sum, row) => sum + row.amount, 0);
+    expect(total).toBe(100000);
+  });
+
+  test('carries later sweeps into the offset so the balance stays put', async () => {
+    const providerAccountId = 'sf-account-hsa';
+    const acctId = await db.insertAccount({
+      id: 'acct-hsa',
+      account_id: providerAccountId,
+      name: 'HSA',
+      account_sync_source: 'simpleFin',
+      offbudget: 1,
+    });
+
+    mockSimpleFinTransactions(
+      simpleFinResponse(
+        providerAccountId,
+        [
+          {
+            booked: true,
+            date: '2017-10-02',
+            payeeName: 'Coffee Shop',
+            transactionAmount: { amount: '-12.34' },
+            transactionId: 'tx-coffee',
+          },
+        ],
+        100000,
+      ),
+    );
+    await simpleFinBatchSync([{ id: acctId, account_id: providerAccountId }]);
+
+    mockSimpleFinTransactions(
+      simpleFinResponse(
+        providerAccountId,
+        [sweepTransaction('tx-sweep-1', '2017-10-05', -50)],
+        95000,
+      ),
+    );
+    await simpleFinBatchSync([{ id: acctId, account_id: providerAccountId }]);
+
+    const rows = await getAccountRows(acctId);
+    const offset = rows.find(
+      row => row.financial_id === '__internal_transfer_offset__',
+    );
+    expect(offset).toBeDefined();
+    expect(offset.amount).toBe(-5000);
+    expect(rows.some(row => row.financial_id === 'tx-sweep-1')).toBe(false);
+
+    // The offset replaces the filtered sweep, so the balance is unchanged.
+    const total = rows.reduce((sum, row) => sum + row.amount, 0);
+    expect(total).toBe(95000);
+
+    // Bank syncs re-download the same window every time; a repeat sync must
+    // not double-count the sweep into the offset.
+    await simpleFinBatchSync([{ id: acctId, account_id: providerAccountId }]);
+    const afterRepeat = await getAccountRows(acctId);
+    const repeatOffset = afterRepeat.find(
+      row => row.financial_id === '__internal_transfer_offset__',
+    );
+    expect(repeatOffset.amount).toBe(-5000);
+    expect(afterRepeat.reduce((sum, row) => sum + row.amount, 0)).toBe(95000);
+  });
+
+  test('removes sweeps that were imported before the filter existed', async () => {
+    const providerAccountId = 'sf-account-hsa';
+    const acctId = await db.insertAccount({
+      id: 'acct-hsa',
+      account_id: providerAccountId,
+      name: 'HSA',
+      account_sync_source: 'simpleFin',
+      offbudget: 1,
+    });
+    await db.insertTransaction({
+      id: 'start',
+      account: acctId,
+      amount: 100000,
+      date: '2017-10-01',
+      starting_balance_flag: true,
+    });
+    await db.insertTransaction({
+      id: 'old-sweep',
+      account: acctId,
+      amount: 5000,
+      date: '2017-10-02',
+      imported_payee: 'Into Core Account Fdic Insured Deposit',
+      imported_id: 'old-sweep',
+    });
+
+    mockSimpleFinTransactions(
+      simpleFinResponse(
+        providerAccountId,
+        [
+          {
+            booked: true,
+            date: '2017-10-06',
+            payeeName: 'Coffee Shop',
+            transactionAmount: { amount: '-10.00' },
+            transactionId: 'tx-coffee',
+          },
+        ],
+        104000,
+      ),
+    );
+    await simpleFinBatchSync([{ id: acctId, account_id: providerAccountId }]);
+
+    const rows = await getAccountRows(acctId);
+    expect(rows.some(row => row.financial_id === 'old-sweep')).toBe(false);
+
+    const offset = rows.find(
+      row => row.financial_id === '__internal_transfer_offset__',
+    );
+    expect(offset).toBeDefined();
+    expect(offset.amount).toBe(5000);
+
+    // Starting balance + old sweep + new transaction, unchanged by the
+    // removal because the sweep's value moved into the offset.
+    const total = rows.reduce((sum, row) => sum + row.amount, 0);
+    expect(total).toBe(104000);
+  });
 });
