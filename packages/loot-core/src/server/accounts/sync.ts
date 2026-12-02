@@ -35,7 +35,7 @@ import type {
   TransactionEntity,
 } from '#types/models';
 
-import { getStartingBalancePayee } from './payees';
+import { createPayee, getStartingBalancePayee } from './payees';
 import { title } from './title';
 
 function BankSyncError(type: string, code: string, details?: object) {
@@ -55,6 +55,110 @@ function makeSplitTransaction(trans, subtransactions) {
     ),
   });
   return [parent, ...sub];
+}
+
+// Some bank-synced accounts (most notably HSAs and investment accounts)
+// expose the internal sweep between the account's cash and "core"
+// sub-accounts as ordinary transactions. The bank reports both directions —
+// a purchase into the core account and a redemption back out — so the
+// register fills up with deposits and payments that cancel each other out.
+// They aren't real income or spending, so we keep them out of the register
+// and carry their net value in a single adjustment transaction, which keeps
+// the account balance matching the bank.
+const INTERNAL_TRANSFER_OFFSET_ID = '__internal_transfer_offset__';
+const INTERNAL_TRANSFER_PATTERNS = [
+  /purchase into core account/i,
+  /redemption from core account/i,
+];
+
+export function isInternalTransferTransaction(trans) {
+  const text = [trans.payeeName, trans.imported_payee, trans.notes]
+    .filter(Boolean)
+    .join(' ');
+  return INTERNAL_TRANSFER_PATTERNS.some(pattern => pattern.test(text));
+}
+
+async function accountHasInternalTransfers(
+  acctId: AccountEntity['id'],
+): Promise<boolean> {
+  const row = await db.first<{ id: string }>(
+    `SELECT id FROM transactions
+     WHERE acct = ? AND tombstone = 0 AND financial_id IS NOT NULL
+       AND (imported_description LIKE '%core account%'
+            OR notes LIKE '%core account%')
+     LIMIT 1`,
+    [acctId],
+  );
+  return row != null;
+}
+
+async function removeExistingInternalTransfers(
+  acctId: AccountEntity['id'],
+): Promise<void> {
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM transactions
+     WHERE acct = ? AND tombstone = 0 AND financial_id IS NOT NULL
+       AND (imported_description LIKE '%core account%'
+            OR notes LIKE '%core account%')`,
+    [acctId],
+  );
+
+  for (const row of rows) {
+    await db.deleteTransaction(row);
+  }
+}
+
+/**
+ * Keep the account's single internal-transfer offset transaction equal to
+ * whatever is needed for the register to total the balance the bank reports.
+ * Because the bank often re-downloads the same ~90 days of transactions on
+ * every sync, the offset is recomputed from the reported balance rather than
+ * accumulated, so re-syncs can never double-count a sweep. It is dated at the
+ * account's oldest transaction so the fuzzy matcher never attaches an
+ * incoming bank transaction to it.
+ */
+async function reconcileInternalTransferOffset(
+  acctId: AccountEntity['id'],
+  reportedBalance: number,
+): Promise<void> {
+  const { total } = await db.first<{ total: number | null }>(
+    `SELECT SUM(amount) AS total FROM transactions
+     WHERE acct = ? AND tombstone = 0
+       AND (financial_id IS NULL OR financial_id != ?)`,
+    [acctId, INTERNAL_TRANSFER_OFFSET_ID],
+  );
+  const amount = reportedBalance - (total ?? 0);
+
+  const existing = await db.first<{ id: string; amount: number }>(
+    `SELECT id, amount FROM transactions
+     WHERE acct = ? AND financial_id = ? AND tombstone = 0`,
+    [acctId, INTERNAL_TRANSFER_OFFSET_ID],
+  );
+
+  if (existing) {
+    if (existing.amount !== amount) {
+      await db.updateTransaction({ id: existing.id, amount });
+    }
+    return;
+  }
+
+  if (amount === 0) {
+    return;
+  }
+
+  const oldest = await getAccountOldestTransaction(acctId);
+  const payee = await createPayee('Internal transfers (excluded)');
+  await db.insertTransaction({
+    account: acctId,
+    amount,
+    payee,
+    date: oldest?.date ?? monthUtils.currentDay(),
+    cleared: true,
+    imported_id: INTERNAL_TRANSFER_OFFSET_ID,
+    notes:
+      'Net value of internal transfers between this account and its ' +
+      'sub-accounts. Kept out of the register so the account stays in balance.',
+  });
 }
 
 function getAccountBalance(account) {
@@ -141,7 +245,10 @@ async function retryIfIncomplete(
       transactions.length === 0 ||
       (newestExisting && newestResponse && newestResponse < newestExisting)
     ) {
-      const retry = (await downloadSimpleFinTransactions(acctId, startDate)) as {
+      const retry = (await downloadSimpleFinTransactions(
+        acctId,
+        startDate,
+      )) as {
         transactions?: unknown[];
         accountBalance?: unknown;
         startingBalance?: unknown;
@@ -1167,8 +1274,20 @@ async function processBankSyncDownload(
     startingBalance: currentBalance,
   } = download;
 
+  // Accounts that expose their internal cash <-> core sweeps as ordinary
+  // transactions would otherwise show a deposit and an offsetting payment
+  // for every real movement. Filter those rows out of the import and let
+  // the offset transaction below keep the balance intact.
+  const ignoresInternalTransfers =
+    (originalTransactions ?? []).some(isInternalTransferTransaction) ||
+    (await accountHasInternalTransfers(id));
+  const transactions = ignoresInternalTransfers
+    ? originalTransactions.filter(
+        trans => !isInternalTransferTransaction(trans),
+      )
+    : originalTransactions;
+
   if (initialSync) {
-    const { transactions } = download;
     let balanceToUse = currentBalance;
 
     // Use custom starting balance if provided, otherwise calculate it
@@ -1252,21 +1371,31 @@ async function processBankSyncDownload(
     });
   }
 
-  const transactions = originalTransactions.map(trans => ({
+  const syncTransactions = transactions.map(trans => ({
     ...trans,
     account: id,
   }));
 
   return runMutator(async () => {
+    // Remove internal-transfer rows that were imported before this
+    // behaviour existed.
+    if (ignoresInternalTransfers) {
+      await removeExistingInternalTransfers(id);
+    }
+
     const result = await reconcileTransactions(
       id,
-      importTransactions ? transactions : [],
+      importTransactions ? syncTransactions : [],
       true,
       useStrictIdChecking,
       false,
       true,
       updateDates,
     );
+
+    if (ignoresInternalTransfers && currentBalance != null) {
+      await reconcileInternalTransferOffset(id, currentBalance);
+    }
 
     if (currentBalance != null) {
       const balanceDate = download.accountBalance?.[0]?.referenceDate;
